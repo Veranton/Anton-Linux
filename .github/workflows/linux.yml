@@ -1,0 +1,43 @@
+name: Linux qualification
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Rust tests
+        run: cargo test --locked --workspace
+      - name: Frontend tests and production build
+        working-directory: web
+        run: |
+          npm ci
+          npm test
+          npm run build
+          npx playwright install --with-deps chromium
+      - name: Container and browser smoke tests
+        env:
+          ANTON_EXPECT_ARCH: ${{ matrix.arch }}
+          ANTON_SMOKE_BROWSER: '1'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apache2-utils
+          bash scripts/smoke-compose.sh --build

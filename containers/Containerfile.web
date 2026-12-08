@@ -1,0 +1,13 @@
+FROM node:24-bookworm-slim AS build
+WORKDIR /src
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
+FROM nginx:stable-bookworm
+COPY --from=build /src/dist/ /usr/share/nginx/html/
+COPY containers/dashboard.conf.template containers/dashboard-entrypoint.sh /etc/anton/
+USER 10001:10001
+EXPOSE 8443
+ENTRYPOINT ["/bin/sh", "/etc/anton/dashboard-entrypoint.sh"]

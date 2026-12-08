@@ -1,0 +1,18 @@
+FROM rust:1.98.1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY engine ./engine
+COPY src ./src
+RUN cargo build --locked --release \
+    --bin anton --bin anton_api --bin anton_worker
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends curl libgcc-s1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 anton \
+    && useradd --uid 10001 --gid 10001 --no-create-home anton \
+    && install -d -m 0700 -o anton -g anton /run/anton /var/lib/anton
+COPY --from=build /src/target/release/anton /src/target/release/anton_api /src/target/release/anton_worker /usr/local/bin/
+ENV ANTON_RUNTIME_DIR=/run/anton ANTON_HISTORY_DIR=/var/lib/anton
+USER 10001:10001
+CMD ["anton_api"]

@@ -1,0 +1,71 @@
+worker_processes 1;
+pid /tmp/nginx.pid;
+error_log /dev/stderr warn;
+events { worker_connections 256; }
+
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    access_log /dev/stdout;
+    client_body_temp_path /tmp/client-body;
+    proxy_temp_path /tmp/proxy;
+    fastcgi_temp_path /tmp/fastcgi;
+    uwsgi_temp_path /tmp/uwsgi;
+    scgi_temp_path /tmp/scgi;
+
+    upstream anton_scanner {
+        server unix:/run/anton/anton.sock;
+    }
+
+    map $http_host $allowed_host {
+        default 0;
+        "${ANTON_DASHBOARD_AUTHORITY}" 1;
+    }
+
+    map "$request_method:$uri" $allowed_api_route {
+        default 0;
+        "GET:/api/status" 1;
+        "GET:/api/detections" 1;
+        "GET:/api/scans" 1;
+        "POST:/api/scan/file" 1;
+        "POST:/api/scan/full" 1;
+        "~^(GET|DELETE):/api/scan/jobs/[0-9a-f]{32}$" 1;
+    }
+
+    map "$request_method:$http_origin" $allowed_api_origin {
+        default 0;
+        ~^GET: 1;
+        "POST:${ANTON_DASHBOARD_ORIGIN}" 1;
+        "DELETE:${ANTON_DASHBOARD_ORIGIN}" 1;
+    }
+
+    server {
+        listen 8443 ssl;
+        ssl_certificate /run/anton-tls/fullchain.pem;
+        ssl_certificate_key /run/anton-tls/privkey.pem;
+        ssl_protocols TLSv1.2 TLSv1.3;
+
+        auth_basic "Anton Linux";
+        auth_basic_user_file /run/anton-tls/htpasswd;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+
+        if ($allowed_host = 0) { return 421; }
+
+        location /api/ {
+            if ($allowed_api_route = 0) { return 404; }
+            if ($allowed_api_origin = 0) { return 403; }
+            client_max_body_size 8k;
+            proxy_set_header Authorization "";
+            proxy_connect_timeout 3s;
+            proxy_read_timeout 15s;
+            proxy_pass http://anton_scanner;
+        }
+
+        location / {
+            root /usr/share/nginx/html;
+            try_files $uri $uri/ =404;
+        }
+    }
+}

@@ -1,0 +1,32 @@
+# Rust and frontend build outputs
+/target/
+/web/node_modules/
+/web/dist/
+/web/coverage/
+/web/playwright-report/
+/web/test-results/
+
+# Local service state and image exports
+.anton-runtime/
+anton.history.json
+anton.history.sqlite
+anton.history.sqlite-*
+/artifacts/
+/*.oci.tar
+*.log
+
+# Deployment settings and credentials
+.env
+.env.*
+!/.env.example
+credentials/
+htpasswd
+.htpasswd
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local editor files
+.DS_Store
+*.swp

@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "version": "anton-diagnostic-2",
+  "rules": [
+    {
+      "id": "anton.diagnostic.sha256.v1",
+      "sha256": "b0b05e254a8dd4b50d8fae911552ccb54fb20348d4cec9c015ea5f7e44b36b63"
+    },
+    {
+      "id": "anton.diagnostic.marker.v1",
+      "pattern_hex": "414e544f4e3a3a494e4552542d444941474e4f535449432d4d41524b45523a3a31"
+    },
+    {
+      "id": "anton.diagnostic.eicar.sha256",
+      "sha256": "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"
+    }
+  ]
+}
