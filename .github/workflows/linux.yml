@@ -6,6 +6,18 @@ permissions:
   contents: read
 
 jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Alert rater tests
+        run: cargo test --locked --manifest-path watch/Cargo.toml
+      - name: Falco accepts the rules
+        run: >
+          docker run --rm -v "$PWD/watch/rules:/rules:ro"
+          --entrypoint /usr/bin/falco falcosecurity/falco:0.45.2
+          -V /rules/falco_base_rules.yaml -V /rules/anton_rules.yaml
   linux:
     strategy:
       fail-fast: false

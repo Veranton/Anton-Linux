@@ -13,8 +13,7 @@ sudo -v
 
 duration=()
 if [[ ${1:-} == --test ]]; then
-  duration=(-M 45)
-  # Lets Falco look up the names of rootless Podman containers.
+  duration=(-M 60)
   (sleep 12 && bash "$here/test-alerts.sh") &
 fi
 
@@ -23,11 +22,14 @@ systemctl --user start podman.socket 2>/dev/null || true
 
 # These options apply to this run only; the installed Falco service is not changed.
 # Falco's own startup messages go to falco.log so only rated alerts are shown.
+# File output is off so this run does not add a second copy of each alert to a file
+# the installed service writes, such as the one Wazuh reads.
 if ! sudo falco "${duration[@]}" -U \
   -r "$here/rules/falco_base_rules.yaml" \
   -r "$here/rules/anton_rules.yaml" \
   -o json_output=true \
   -o stdout_output.enabled=true \
+  -o file_output.enabled=false \
   -o syslog_output.enabled=false \
   -o webserver.enabled=false \
   2>"$here/falco.log" \

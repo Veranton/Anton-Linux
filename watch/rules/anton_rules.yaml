@@ -10,12 +10,26 @@
 - macro: anton_container
   condition: (anton_scanner or anton_dashboard)
 
-# Shells that compose.yaml and the dashboard entrypoint start themselves.
+# Shells that compose.yaml and the dashboard image start themselves. Each must match
+# the whole command, so nothing can be added to it. Update these when the health checks
+# in compose.yaml change.
 - macro: anton_expected_shell
   condition: >
-    ((anton_scanner and proc.cmdline startswith "sh -c curl -fsS --max-time 2 --unix-socket /run/anton/anton.sock")
-     or (anton_dashboard and proc.cmdline contains "/etc/anton/dashboard-entrypoint.sh")
-     or (anton_dashboard and proc.cmdline startswith "sh -c test " and proc.cmdline contains "127.0.0.1:8443/api/status"))
+    ((anton_scanner and proc.cmdline = "sh -c curl -fsS --max-time 2 --unix-socket /run/anton/anton.sock http://localhost/api/status | grep -q '\"root_status\":\"ready\"'")
+     or (anton_dashboard and proc.cmdline = "sh /etc/anton/dashboard-entrypoint.sh")
+     or (anton_dashboard and proc.cmdline = "sh -c test \"$(curl -ksS --max-time 2 -o /dev/null -w '%{http_code}' -H \"Host: ${ANTON_DASHBOARD_ORIGIN#https://}\" https://127.0.0.1:8443/api/status)\" = 401"))
+
+# Falco reports only the first rule that matches, and its general rules load before ours.
+# These two are rated low, so they skip Anton containers and let our shell rule report.
+- rule: Terminal shell in container
+  condition: and not anton_container
+  override:
+    condition: append
+
+- rule: Run shell untrusted
+  condition: and not anton_container
+  override:
+    condition: append
 
 - list: anton_programs
   items: [anton, anton_api, anton_worker]
@@ -26,6 +40,39 @@
 
 - list: anton_miner_names
   items: [xmrig, minerd, cpuminer, ethminer, nbminer, t-rex]
+
+# Used by the dashboard's entrypoint and health check, or by the container runtime.
+- list: anton_dashboard_programs
+  items: [nginx, curl, grep, wc, envsubst, runc, crun, "runc:[2:INIT]"]
+
+- rule: Anton - Dashboard secret read by another program
+  desc: Only the web server should read the dashboard's private key and password file.
+  condition: >
+    open_read and anton_dashboard
+    and fd.name in (/run/anton-tls/privkey.pem, /run/anton-tls/htpasswd)
+    and not proc.name = nginx
+  output: Dashboard secret opened | file=%fd.name command=%proc.cmdline user=%user.name container.name=%container.name image=%container.image.repository
+  priority: CRITICAL
+  tags: [anton, container, credentials]
+
+- rule: Anton - Unexpected program in dashboard
+  desc: The dashboard image only needs the web server, its startup script and its health check.
+  condition: >
+    spawned_process and anton_dashboard
+    and not shell_procs
+    and not proc.name in (anton_dashboard_programs)
+  output: Unexpected program in the Anton dashboard | command=%proc.cmdline parent=%proc.pname user=%user.name container.name=%container.name image=%container.image.repository
+  priority: WARNING
+  tags: [anton, container, process]
+
+- rule: Anton - Network connection from dashboard
+  desc: The dashboard only receives visitors. Its health check connects to itself.
+  condition: >
+    evt.type=connect and anton_dashboard and (fd.typechar=4 or fd.typechar=6)
+    and not fd.sip in ("127.0.0.1", "::1")
+  output: Anton dashboard connected out | connection=%fd.name command=%proc.cmdline container.name=%container.name image=%container.image.repository
+  priority: CRITICAL
+  tags: [anton, container, network]
 
 - rule: Anton - Shell in Anton container
   desc: Someone or something started a shell inside an Anton container.
