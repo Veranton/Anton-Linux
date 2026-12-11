@@ -2,7 +2,7 @@
 
 ## Project Structure
 
-Anton Linux is a report-only scanner for Linux ARM64 and x86-64. The Rust CLI, broker, and worker live in `src/`. Scan rules and bounded file inspection live in `engine/`. The HTTPS dashboard lives in `web/src/`. Rust integration tests live in `tests/`, frontend tests in `web/test/`, and harmless scan fixtures in `bench/fixtures/`. Deployment uses `compose.yaml` and `containers/`. See `README.md` for setup and `docs/linux-reference.md` for scan behavior and the API.
+Anton Linux is a report-only scanner for Linux ARM64 and x86-64. The Rust CLI, broker, and worker live in `src/`. Scan rules and bounded file inspection live in `engine/`. The HTTPS dashboard lives in `web/src/`. Rust integration tests live in `tests/`, frontend tests in `web/test/`, and harmless scan fixtures in `bench/fixtures/`. Deployment uses `compose.yaml` and `containers/`. Anton Watch, the Falco rules and alert rater, is a separate Rust crate in `watch/`; see `watch/README.md`. See `README.md` for setup and `docs/linux-reference.md` for scan behavior and the API.
 
 ## Build, Test, and Development
 

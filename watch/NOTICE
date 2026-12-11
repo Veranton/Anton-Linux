@@ -1,9 +1,5 @@
 Anton Watch
 
-rules/falco_base_rules.yaml is adapted from the default rules of Falco
-(https://github.com/falcosecurity/rules), Copyright The Falco Authors,
-licensed under the Apache License 2.0 (see LICENSE-APACHE-2.0).
-Changes: seven rules removed; the file's header lists them.
-
-Anton Watch runs the unmodified Falco engine. It is not affiliated with or
-endorsed by the Falco project.
+Anton Watch uses an unmodified Falco installation and its default rules.
+No Falco files are included here. It is not affiliated with or endorsed by
+the Falco project.

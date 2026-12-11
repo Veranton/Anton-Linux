@@ -1,57 +1,46 @@
-# Anton Watch: rules written for Anton Linux.
-# Load after falco_base_rules.yaml, which defines spawned_process, shell_procs and open_write.
+- macro: anton_container
+  condition: (container.image.repository in (anton-linux-scanner, anton-linux-dashboard))
 
 - macro: anton_scanner
-  condition: (container.image.repository endswith "anton-linux-scanner")
+  condition: (anton_container and container.image.repository = anton-linux-scanner)
 
 - macro: anton_dashboard
-  condition: (container.image.repository endswith "anton-linux-dashboard")
+  condition: (anton_container and container.image.repository = anton-linux-dashboard)
 
-- macro: anton_container
-  condition: (anton_scanner or anton_dashboard)
-
-# Shells that compose.yaml and the dashboard image start themselves. Each must match
-# the whole command, so nothing can be added to it. Update these when the health checks
-# in compose.yaml change.
 - macro: anton_expected_shell
   condition: >
     ((anton_scanner and proc.cmdline = "sh -c curl -fsS --max-time 2 --unix-socket /run/anton/anton.sock http://localhost/api/status | grep -q '\"root_status\":\"ready\"'")
-     or (anton_dashboard and proc.cmdline = "sh /etc/anton/dashboard-entrypoint.sh")
-     or (anton_dashboard and proc.cmdline = "sh -c test \"$(curl -ksS --max-time 2 -o /dev/null -w '%{http_code}' -H \"Host: ${ANTON_DASHBOARD_ORIGIN#https://}\" https://127.0.0.1:8443/api/status)\" = 401"))
+    or (anton_dashboard and proc.cmdline = "sh /etc/anton/dashboard-entrypoint.sh")
+    or (anton_dashboard and proc.cmdline = "sh -c test \"$(curl -ksS --max-time 2 -o /dev/null -w '%{http_code}' -H \"Host: ${ANTON_DASHBOARD_ORIGIN#https://}\" https://127.0.0.1:8443/api/status)\" = 401"))
 
-# Falco reports only the first rule that matches, and its general rules load before ours.
-# These two are rated low, so they skip Anton containers and let our shell rule report.
-- rule: Terminal shell in container
-  condition: and not anton_container
-  override:
-    condition: append
+- macro: anton_path_change
+  condition: (evt.type in (rename, renameat, renameat2, unlink, unlinkat))
 
-- rule: Run shell untrusted
-  condition: and not anton_container
-  override:
-    condition: append
+- list: anton_program_paths
+  items: [/usr/local/bin/anton, /usr/local/bin/anton_api, /usr/local/bin/anton_worker]
 
-- list: anton_programs
-  items: [anton, anton_api, anton_worker]
+- list: anton_scanner_helper_paths
+  items: [/usr/bin/curl, /usr/bin/grep]
 
-# Used by the scanner's health check, or by the container runtime while starting it.
-- list: anton_scanner_helpers
-  items: [curl, grep, runc, crun, "runc:[2:INIT]"]
+- macro: anton_runtime_start
+  condition: (proc.exepath = /runc and proc.pname = runc and proc.args = "init")
+
+- list: anton_config_writer_paths
+  items: [/usr/bin/dpkg, /usr/bin/apt, /usr/bin/apt-get, /usr/bin/falco, /usr/bin/falcoctl]
 
 - list: anton_miner_names
   items: [xmrig, minerd, cpuminer, ethminer, nbminer, t-rex]
 
-# Used by the dashboard's entrypoint and health check, or by the container runtime.
-- list: anton_dashboard_programs
-  items: [nginx, curl, grep, wc, envsubst, runc, crun, "runc:[2:INIT]"]
+- list: anton_dashboard_program_paths
+  items: [/usr/sbin/nginx, /usr/bin/curl, /usr/bin/grep, /usr/bin/wc, /usr/bin/envsubst]
 
 - rule: Anton - Dashboard secret read by another program
   desc: Only the web server should read the dashboard's private key and password file.
   condition: >
     open_read and anton_dashboard
     and fd.name in (/run/anton-tls/privkey.pem, /run/anton-tls/htpasswd)
-    and not proc.name = nginx
-  output: Dashboard secret opened | file=%fd.name command=%proc.cmdline user=%user.name container.name=%container.name image=%container.image.repository
+    and not proc.exepath = /usr/sbin/nginx
+  output: Dashboard secret opened | evt_type=%evt.type file=%fd.name command=%proc.cmdline exepath=%proc.exepath user=%user.name container.name=%container.name image=%container.image.repository
   priority: CRITICAL
   tags: [anton, container, credentials]
 
@@ -60,24 +49,28 @@
   condition: >
     spawned_process and anton_dashboard
     and not shell_procs
-    and not proc.name in (anton_dashboard_programs)
-  output: Unexpected program in the Anton dashboard | command=%proc.cmdline parent=%proc.pname user=%user.name container.name=%container.name image=%container.image.repository
+    and not proc.exepath in (anton_dashboard_program_paths)
+    and not anton_runtime_start
+  output: Unexpected program in the Anton dashboard | evt_type=%evt.type command=%proc.cmdline exepath=%proc.exepath parent=%proc.pname user=%user.name container.name=%container.name image=%container.image.repository
   priority: WARNING
   tags: [anton, container, process]
 
 - rule: Anton - Network connection from dashboard
-  desc: The dashboard only receives visitors. Its health check connects to itself.
+  desc: The dashboard only receives visitors. Its health check connects to itself, and only the web server may listen.
   condition: >
-    evt.type=connect and anton_dashboard and (fd.typechar=4 or fd.typechar=6)
+    evt.type in (connect, sendto, sendmsg, bind, listen)
+    and anton_dashboard
+    and (fd.typechar=4 or fd.typechar=6)
     and not fd.sip in ("127.0.0.1", "::1")
-  output: Anton dashboard connected out | connection=%fd.name command=%proc.cmdline container.name=%container.name image=%container.image.repository
+    and not (evt.type in (bind, listen) and proc.exepath = /usr/sbin/nginx)
+  output: Anton dashboard used the network | evt_type=%evt.type connection=%fd.name command=%proc.cmdline exepath=%proc.exepath container.name=%container.name image=%container.image.repository
   priority: CRITICAL
   tags: [anton, container, network]
 
 - rule: Anton - Shell in Anton container
   desc: Someone or something started a shell inside an Anton container.
   condition: spawned_process and anton_container and shell_procs and not anton_expected_shell
-  output: Shell started in an Anton container | command=%proc.cmdline parent=%proc.pname user=%user.name container.name=%container.name image=%container.image.repository
+  output: Shell started in an Anton container | evt_type=%evt.type command=%proc.cmdline parent=%proc.pname user=%user.name container.name=%container.name image=%container.image.repository
   priority: WARNING
   tags: [anton, container, shell]
 
@@ -86,33 +79,48 @@
   condition: >
     spawned_process and anton_scanner
     and not shell_procs
-    and not proc.name in (anton_programs)
-    and not proc.name in (anton_scanner_helpers)
-  output: Unexpected program in the Anton scanner | command=%proc.cmdline parent=%proc.pname user=%user.name container.name=%container.name image=%container.image.repository
+    and not proc.exepath in (anton_program_paths)
+    and not proc.exepath in (anton_scanner_helper_paths)
+    and not anton_runtime_start
+  output: Unexpected program in the Anton scanner | evt_type=%evt.type command=%proc.cmdline exepath=%proc.exepath parent=%proc.pname user=%user.name container.name=%container.name image=%container.image.repository
   priority: WARNING
   tags: [anton, container, process]
 
 - rule: Anton - Network connection from scanner
-  desc: The scanner runs with no network, so any IP connection means that changed.
-  condition: evt.type=connect and anton_scanner and (fd.typechar=4 or fd.typechar=6)
-  output: Anton scanner opened a network connection | connection=%fd.name command=%proc.cmdline container.name=%container.name image=%container.image.repository
+  desc: The scanner runs with no network, so any IP socket activity means that changed.
+  condition: >
+    evt.type in (connect, sendto, sendmsg, bind, listen)
+    and anton_scanner
+    and (fd.typechar=4 or fd.typechar=6)
+  output: Anton scanner used the network | evt_type=%evt.type connection=%fd.name command=%proc.cmdline container.name=%container.name image=%container.image.repository
   priority: CRITICAL
   tags: [anton, container, network]
 
 - rule: Anton - Program file modified
-  desc: Something opened an installed Anton program for writing.
-  condition: open_write and fd.name startswith /usr/local/bin/anton
-  output: Anton program file opened for writing | file=%fd.name command=%proc.cmdline user=%user.name container.name=%container.name image=%container.image.repository
+  desc: An installed Anton program was opened for writing, renamed or removed, or truncate was called in an Anton container.
+  condition: >
+    (open_write and fd.name startswith /usr/local/bin/anton)
+    or (anton_path_change
+        and (fs.path.name startswith /usr/local/bin/anton
+             or fs.path.source startswith /usr/local/bin/anton
+             or fs.path.target startswith /usr/local/bin/anton))
+    or (evt.type=truncate and anton_container)
+  output: Anton program file changed | evt_type=%evt.type file=%fd.name path=%fs.path.name source=%fs.path.source target=%fs.path.target command=%proc.cmdline user=%user.name container.name=%container.name image=%container.image.repository
   priority: CRITICAL
   tags: [anton, filesystem, tampering]
 
 - rule: Anton - Scan history modified by another program
-  desc: Only Anton should write the scan history.
+  desc: Only Anton should change the scan history.
   condition: >
-    open_write and anton_scanner
-    and fd.name startswith /var/lib/anton/
-    and not proc.name in (anton_programs)
-  output: Anton scan history opened for writing | file=%fd.name command=%proc.cmdline container.name=%container.name image=%container.image.repository
+    ((open_write and fd.name startswith /var/lib/anton/)
+     or (anton_path_change
+         and (fs.path.name startswith /var/lib/anton/
+              or fs.path.source startswith /var/lib/anton/
+              or fs.path.target startswith /var/lib/anton/))
+     or evt.type=truncate)
+    and anton_scanner
+    and not proc.exepath in (anton_program_paths)
+  output: Anton scan history changed | evt_type=%evt.type file=%fd.name path=%fs.path.name source=%fs.path.source target=%fs.path.target command=%proc.cmdline exepath=%proc.exepath container.name=%container.name image=%container.image.repository
   priority: ERROR
   tags: [anton, filesystem, tampering]
 
@@ -123,15 +131,19 @@
     and (proc.name in (anton_miner_names)
          or proc.cmdline contains "stratum+tcp://"
          or proc.cmdline contains "stratum+ssl://")
-  output: Possible crypto miner started | command=%proc.cmdline parent=%proc.pname user=%user.name container.name=%container.name image=%container.image.repository
+  output: Possible crypto miner started | evt_type=%evt.type command=%proc.cmdline parent=%proc.pname user=%user.name container.name=%container.name image=%container.image.repository
   priority: CRITICAL
   tags: [anton, process, cryptomining]
 
 - rule: Anton - Monitoring config changed
-  desc: Someone is editing Falco's own configuration or rules.
+  desc: Someone is changing Falco's own configuration or rules.
   condition: >
-    open_write and fd.name startswith /etc/falco/
-    and not proc.name in (dpkg, apt, apt-get, falco, falcoctl)
-  output: Falco configuration opened for writing | file=%fd.name command=%proc.cmdline user=%user.name container.name=%container.name image=%container.image.repository
+    ((open_write and fd.name startswith /etc/falco/)
+     or (anton_path_change
+         and (fs.path.name startswith /etc/falco/
+              or fs.path.source startswith /etc/falco/
+              or fs.path.target startswith /etc/falco/)))
+    and not proc.exepath in (anton_config_writer_paths)
+  output: Falco configuration changed | evt_type=%evt.type file=%fd.name path=%fs.path.name source=%fs.path.source target=%fs.path.target command=%proc.cmdline exepath=%proc.exepath user=%user.name container.name=%container.name image=%container.image.repository
   priority: ERROR
   tags: [anton, filesystem, tampering]

@@ -1,14 +1,12 @@
-//! Reads Falco's JSON alerts on stdin, rates each one and keeps a Markdown report.
-//! It only reports: it never patches or changes anything.
-
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-/// How many recent alerts per rating the report lists. Counts include all of them.
 const MAX_LISTED: usize = 200;
+const ANTON_IMAGES: [&str; 2] = ["anton-linux-scanner", "anton-linux-dashboard"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rating {
@@ -46,12 +44,10 @@ struct Alert {
     command: String,
 }
 
-/// Falco's priority sets the rating. Anything inside an Anton container moves up one level.
 fn rate(priority: &str, in_anton: bool) -> Rating {
     let base = match priority.to_ascii_lowercase().as_str() {
         "emergency" | "alert" | "critical" | "error" => Rating::High,
         "notice" | "informational" | "info" | "debug" => Rating::Low,
-        // "warning", and anything unrecognised so it is not buried.
         _ => Rating::Medium,
     };
     match (in_anton, base) {
@@ -61,8 +57,6 @@ fn rate(priority: &str, in_anton: bool) -> Rating {
     }
 }
 
-/// Alert text can be chosen by an attacker (file names, command lines), so remove
-/// anything that could control the terminal or break out of the report's table.
 fn clean(text: &str) -> String {
     let mut out: String = text
         .chars()
@@ -83,7 +77,6 @@ fn clean(text: &str) -> String {
     out
 }
 
-/// Returns None for lines that are not Falco alerts.
 fn parse(line: &str) -> Option<Alert> {
     let value: Value = serde_json::from_str(line).ok()?;
     let rule = value.get("rule")?.as_str()?;
@@ -92,7 +85,7 @@ fn parse(line: &str) -> Option<Alert> {
 
     let image = field("container.image.repository");
     let name = field("container.name");
-    let in_anton = image.contains("anton-linux-") || name.contains("anton-linux-");
+    let in_anton = ANTON_IMAGES.contains(&image);
     let place = [image, name]
         .into_iter()
         .find(|s| !s.is_empty())
@@ -154,10 +147,18 @@ impl Report {
         out
     }
 
-    /// Write to a temporary file first so a reader never sees half a report.
     fn save(&self, path: &Path) -> io::Result<()> {
         let temp = path.with_extension("tmp");
-        fs::write(&temp, self.markdown())?;
+        match fs::remove_file(&temp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        file.write_all(self.markdown().as_bytes())?;
         fs::rename(temp, path)
     }
 }
@@ -212,7 +213,7 @@ mod tests {
     fn anton_containers_move_up_one_level() {
         assert_eq!(rate("Notice", true), Rating::Medium);
         assert_eq!(rate("Warning", true), Rating::High);
-        let line = r#"{"rule":"R","priority":"Warning","output_fields":{"container.image.repository":"localhost/anton-linux-scanner","proc.cmdline":"sh"}}"#;
+        let line = r#"{"rule":"R","priority":"Warning","output_fields":{"container.image.repository":"anton-linux-scanner","proc.cmdline":"sh"}}"#;
         assert_eq!(parse(line).unwrap().rating, Rating::High);
     }
 
@@ -220,6 +221,30 @@ mod tests {
     fn attacker_text_cannot_break_the_output() {
         let cleaned = clean("a\u{1b}[2J\n| b ` c\u{202E}");
         assert_eq!(cleaned, "a [2J / b ' c");
+    }
+
+    #[test]
+    fn only_exact_anton_images_move_up() {
+        for image in ["evil/anton-linux-scanner", "anton-linux-scanner-x", "nginx"] {
+            let line = format!(
+                r#"{{"rule":"R","priority":"Warning","output_fields":{{"container.image.repository":"{image}","container.name":"anton-linux-scanner"}}}}"#
+            );
+            assert_eq!(parse(&line).unwrap().rating, Rating::Medium, "{image}");
+        }
+    }
+
+    #[test]
+    fn report_is_readable_only_by_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("anton-watch-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.md");
+        fs::write(dir.join("report.tmp"), "stale").unwrap();
+        fs::write(&path, "old").unwrap();
+        Report::default().save(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
