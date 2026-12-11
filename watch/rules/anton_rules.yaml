@@ -1,0 +1,90 @@
+# Anton Watch: rules written for Anton Linux.
+# Load after falco_base_rules.yaml, which defines spawned_process, shell_procs and open_write.
+
+- macro: anton_scanner
+  condition: (container.image.repository endswith "anton-linux-scanner")
+
+- macro: anton_dashboard
+  condition: (container.image.repository endswith "anton-linux-dashboard")
+
+- macro: anton_container
+  condition: (anton_scanner or anton_dashboard)
+
+# Shells that compose.yaml and the dashboard entrypoint start themselves.
+- macro: anton_expected_shell
+  condition: >
+    ((anton_scanner and proc.cmdline startswith "sh -c curl -fsS --max-time 2 --unix-socket /run/anton/anton.sock")
+     or (anton_dashboard and proc.cmdline contains "/etc/anton/dashboard-entrypoint.sh")
+     or (anton_dashboard and proc.cmdline startswith "sh -c test " and proc.cmdline contains "127.0.0.1:8443/api/status"))
+
+- list: anton_programs
+  items: [anton, anton_api, anton_worker]
+
+# Used by the scanner's health check, or by the container runtime while starting it.
+- list: anton_scanner_helpers
+  items: [curl, grep, runc, crun, "runc:[2:INIT]"]
+
+- list: anton_miner_names
+  items: [xmrig, minerd, cpuminer, ethminer, nbminer, t-rex]
+
+- rule: Anton - Shell in Anton container
+  desc: Someone or something started a shell inside an Anton container.
+  condition: spawned_process and anton_container and shell_procs and not anton_expected_shell
+  output: Shell started in an Anton container | command=%proc.cmdline parent=%proc.pname user=%user.name container.name=%container.name image=%container.image.repository
+  priority: WARNING
+  tags: [anton, container, shell]
+
+- rule: Anton - Unexpected program in scanner
+  desc: The scanner image only needs Anton's own programs and its health check.
+  condition: >
+    spawned_process and anton_scanner
+    and not shell_procs
+    and not proc.name in (anton_programs)
+    and not proc.name in (anton_scanner_helpers)
+  output: Unexpected program in the Anton scanner | command=%proc.cmdline parent=%proc.pname user=%user.name container.name=%container.name image=%container.image.repository
+  priority: WARNING
+  tags: [anton, container, process]
+
+- rule: Anton - Network connection from scanner
+  desc: The scanner runs with no network, so any IP connection means that changed.
+  condition: evt.type=connect and anton_scanner and (fd.typechar=4 or fd.typechar=6)
+  output: Anton scanner opened a network connection | connection=%fd.name command=%proc.cmdline container.name=%container.name image=%container.image.repository
+  priority: CRITICAL
+  tags: [anton, container, network]
+
+- rule: Anton - Program file modified
+  desc: Something opened an installed Anton program for writing.
+  condition: open_write and fd.name startswith /usr/local/bin/anton
+  output: Anton program file opened for writing | file=%fd.name command=%proc.cmdline user=%user.name container.name=%container.name image=%container.image.repository
+  priority: CRITICAL
+  tags: [anton, filesystem, tampering]
+
+- rule: Anton - Scan history modified by another program
+  desc: Only Anton should write the scan history.
+  condition: >
+    open_write and anton_scanner
+    and fd.name startswith /var/lib/anton/
+    and not proc.name in (anton_programs)
+  output: Anton scan history opened for writing | file=%fd.name command=%proc.cmdline container.name=%container.name image=%container.image.repository
+  priority: ERROR
+  tags: [anton, filesystem, tampering]
+
+- rule: Anton - Crypto miner started
+  desc: A known miner name, or a mining pool address on the command line.
+  condition: >
+    spawned_process
+    and (proc.name in (anton_miner_names)
+         or proc.cmdline contains "stratum+tcp://"
+         or proc.cmdline contains "stratum+ssl://")
+  output: Possible crypto miner started | command=%proc.cmdline parent=%proc.pname user=%user.name container.name=%container.name image=%container.image.repository
+  priority: CRITICAL
+  tags: [anton, process, cryptomining]
+
+- rule: Anton - Monitoring config changed
+  desc: Someone is editing Falco's own configuration or rules.
+  condition: >
+    open_write and fd.name startswith /etc/falco/
+    and not proc.name in (dpkg, apt, apt-get, falco, falcoctl)
+  output: Falco configuration opened for writing | file=%fd.name command=%proc.cmdline user=%user.name container.name=%container.name image=%container.image.repository
+  priority: ERROR
+  tags: [anton, filesystem, tampering]
