@@ -26,11 +26,24 @@ jobs:
           cargo clippy --locked --manifest-path watch/Cargo.toml --all-targets -- -D warnings
       - name: Alert rater tests
         run: cargo test --locked --manifest-path watch/Cargo.toml
-      - name: Falco accepts the rules
-        run: >
-          docker run --rm -v "$PWD/watch/rules:/rules:ro"
-          --entrypoint /usr/bin/falco falcosecurity/falco:0.45.2
-          -V /etc/falco/falco_rules.yaml -V /rules/anton_rules.yaml
+      - name: Falco accepts the default and registry rules
+        env:
+          ANTON_SCANNER_IMAGE: registry.example:5000/anton/scanner:release
+          ANTON_DASHBOARD_IMAGE: registry.example/anton/dashboard@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        run: |
+          here="$PWD/watch"
+          source "$here/compose-images.sh"
+          compose_repositories
+          test "$ANTON_SCANNER_REPOSITORY" = registry.example:5000/anton/scanner
+          test "$ANTON_DASHBOARD_REPOSITORY" = registry.example/anton/dashboard
+          rendered=$(mktemp -d)
+          trap 'rm -rf -- "$rendered"' EXIT
+          render_anton_rules >"$rendered/anton_rules.yaml"
+          for dir in "$here/rules" "$rendered"; do
+            docker run --rm -v "$dir:/rules:ro" \
+              --entrypoint /usr/bin/falco falcosecurity/falco:0.45.2 \
+              -V /etc/falco/falco_rules.yaml -V /rules/anton_rules.yaml
+          done
   linux:
     strategy:
       fail-fast: false

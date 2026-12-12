@@ -2,44 +2,38 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-service=falco-modern-bpf.service
+source "$here/compose-images.sh"
+
+if (( $# == 0 )); then
+  exec bash "$here/run-local.sh" --test
+fi
+
+run=$1
+stream=$2
+report=$3
+log=$4
 base=alpine:3
-scanner_image=anton-linux-scanner:local
-dashboard_image=anton-linux-dashboard:local
-run=anton-watch-test-$$
+scanner_image=${ANTON_SCANNER_REPOSITORY:?}:fixture
+dashboard_image=${ANTON_DASHBOARD_REPOSITORY:?}:fixture
 scanner=$run-scanner
 dashboard=$run-dashboard
 quiet_scanner=$run-quiet-scanner
 quiet_dashboard=$run-quiet-dashboard
 source=$run-source
 containers=("$source" "$scanner" "$dashboard" "$quiet_scanner" "$quiet_dashboard")
-built=()
-tagged=()
-backed_up=()
-pulled=false
+images=()
 fake=
 failures=0
 
 cleanup() {
   trap - EXIT INT TERM
-  local job image
-  for job in $(jobs -pr); do kill "$job" 2>/dev/null || true; done
+  local image
   docker rm -f "${containers[@]}" >/dev/null 2>&1 || true
-  for image in "${tagged[@]}"; do
-    docker rmi "$image" >/dev/null 2>&1 || true
-  done
-  for image in "${backed_up[@]}"; do
-    docker tag "${image%:*}:watch-backup-$$" "$image" &&
-      docker rmi "${image%:*}:watch-backup-$$" >/dev/null
-  done
-  for image in "${built[@]}"; do
+  for image in "${images[@]}"; do
     docker rmi "$image" >/dev/null 2>&1 || true
   done
   if [[ -n $fake ]]; then
     rm -rf "$fake"
-  fi
-  if [[ $pulled == true ]]; then
-    docker rmi "$base" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -51,18 +45,11 @@ stop() {
   exit 1
 }
 
-for tool in docker jq journalctl script; do
+for tool in docker jq script; do
   command -v "$tool" >/dev/null || stop "$tool is not installed."
 done
 docker info >/dev/null 2>&1 || stop "Docker is not reachable by this user."
-systemctl is-active --quiet "$service" || stop "$service is not running."
-cmp -s "$here/rules/anton_rules.yaml" /etc/falco/rules.d/anton_rules.yaml ||
-  stop "the installed rules differ from this checkout. Run: sudo bash $here/install-falco-rules.sh"
-cmp -s "$here/falco/anton-watch.yaml" /etc/falco/config.d/anton-watch.yaml ||
-  stop "the installed config differs from this checkout. Run: sudo bash $here/install-falco-rules.sh"
-
-compose=$(ANTON_DASHBOARD_ORIGIN=https://anton.invalid ANTON_DASHBOARD_CREDENTIALS=/nonexistent \
-  docker compose --project-directory "$here/.." -f "$here/../compose.yaml" config --format json)
+compose=$(compose_config)
 health_command() {
   jq -er --arg service "$1" '.services[$service].healthcheck.test[1] | gsub("\\$\\$"; "$")' <<<"$compose"
 }
@@ -71,21 +58,21 @@ dashboard_health=$(health_command dashboard)
 
 if ! docker image inspect "$base" >/dev/null 2>&1; then
   docker pull --quiet "$base" >/dev/null
-  pulled=true
 fi
 docker create --name "$source" "$base" true >/dev/null
 for image in "$scanner_image" "$dashboard_image"; do
   if docker image inspect "$image" >/dev/null 2>&1; then
-    docker tag "$image" "${image%:*}:watch-backup-$$"
-    backed_up+=("$image")
-  else
-    tagged+=("$image")
+    stop "fixture image $image already exists."
   fi
-  built+=("$(docker commit "$source" "$image")")
+  docker commit "$source" "$image" >/dev/null
+  images+=("$image")
 done
 
-cursor=$(journalctl -n 0 --show-cursor | sed -n 's/^-- cursor: //p')
-[[ -n $cursor ]] || stop "cannot read the journal."
+for attempt in {1..20}; do
+  if grep -q "Opening 'syscall' source" "$log"; then break; fi
+  sleep 1
+done
+grep -q "Opening 'syscall' source" "$log" || stop "Falco did not open the syscall source."
 
 start() {
   docker run -d --pull=never --network=none --name "$@" sleep 600 >/dev/null
@@ -126,6 +113,9 @@ docker exec "$dashboard" /bin/sh -c 'id # /etc/anton/dashboard-entrypoint.sh' >/
 script -qec "docker exec -it $scanner /bin/sh -c ': anton-test-tty'" /dev/null >/dev/null 2>&1 || true
 docker exec "$dashboard" cat /run/anton-tls/privkey.pem >/dev/null 2>&1 || true
 docker exec "$dashboard" timeout 3 nc 192.0.2.1 4005 >/dev/null 2>&1 || true
+docker exec -d "$dashboard" timeout 5 nc -l -p 8443 -s 127.0.0.1
+sleep 1
+docker exec "$dashboard" nc -z -w 1 127.0.0.1 8443 >/dev/null 2>&1 || true
 docker exec "$quiet_dashboard" /bin/sh /etc/anton/dashboard-entrypoint.sh >/dev/null 2>&1 || true
 for quiet in "$quiet_scanner" "$quiet_dashboard"; do
   docker exec "$quiet" /bin/sh -c ': anton-test-control' >/dev/null 2>&1 || true
@@ -133,8 +123,7 @@ done
 sleep 6
 
 alerts() {
-  journalctl -u "$service" --after-cursor="$cursor" -o cat --no-pager |
-    jq -Rc --arg run "$run" 'fromjson? | select((.output_fields["container.name"] // "") | startswith($run))'
+  cat "$stream"
 }
 
 count() {
@@ -148,7 +137,7 @@ count() {
 expect() {
   local label=$1 attempt
   shift
-  for attempt in {1..10}; do
+  for attempt in {1..2}; do
     if (($(count "$@") > 0)); then
       echo "PASS  $label"
       return
@@ -197,6 +186,8 @@ expect "all matching rules fire: upstream drop-and-execute" \
 expect "$secret" "$secret" "$dashboard" "$open" /run/anton-tls/privkey.pem
 expect "$dashboard_program" "$dashboard_program" "$dashboard" "$exec" privkey.pem
 expect "$dashboard_network" "$dashboard_network" "$dashboard" "connect" 192.0.2.1
+expect "dashboard loopback listener" "$dashboard_network" "$dashboard" "bind|listen" 127.0.0.1:8443
+expect "dashboard loopback client outside the health check" "$dashboard_network" "$dashboard" "connect" '->127.0.0.1:8443'
 expect "shell with a terminal" "$shell" "$scanner" "$exec" anton-test-tty
 expect "shell that only mentions the entrypoint" "$shell" "$dashboard" "$exec" dashboard-entrypoint.sh
 
@@ -234,6 +225,20 @@ elif [[ -z $runtime ]]; then
 else
   echo "FAIL  unexpected program alerts for:"
   printf '%s\n' "$runtime"
+  failures=$((failures + 1))
+fi
+
+if awk -F ' [|] ' \
+  -v program="$program" -v scanner_repo="$ANTON_SCANNER_REPOSITORY" \
+  -v secret="$secret" -v dashboard_repo="$ANTON_DASHBOARD_REPOSITORY" '
+    /^## / { high = ($0 ~ /^## HIGH /) }
+    high && $2 == program && $3 == "`" scanner_repo "`" && $5 ~ /anton-test-program/ { scanner_seen = 1 }
+    high && $2 == secret && $3 == "`" dashboard_repo "`" && $4 == "`/run/anton-tls/privkey.pem`" { secret_seen = 1 }
+    END { exit !(scanner_seen && secret_seen) }
+  ' "$report"; then
+  echo "PASS  foreground report contains promoted scanner and dashboard credential alerts"
+else
+  echo "FAIL  foreground report is missing the promoted scanner or dashboard credential alert"
   failures=$((failures + 1))
 fi
 

@@ -19,35 +19,39 @@ Falco's own default rules are used as its package installs them, in `/etc/falco/
 | --- | --- |
 | Either container | A shell being opened, except the exact health checks and entrypoint |
 | Scanner | Unknown programs, any network use, changes to scan history |
-| Dashboard | Unknown programs, network use other than to itself, anything but nginx reading the private key or password file |
+| Dashboard | Unknown programs, IP listeners other than nginx, outbound traffic outside the HTTPS health check, and programs other than nginx opening credentials |
 | Anywhere | Changes to Anton's programs or Falco's configuration, crypto miners |
 
-Programs are trusted by their path, not their name. The shell rule allows the health checks in `compose.yaml` by their exact text. If you change one, update `anton_expected_shell` to match; `test-alerts.sh` fails until you do.
+The rules check executable paths and match the shell commands for the Compose health checks exactly. If a health check changes, update the matching command in `rules/anton_rules.yaml` and run the alert test.
 
 ## Install into the Falco service
 
+Use a Linux host with Falco 0.45.2, its default rules and container metadata plugin, and a kernel that supports modern eBPF. The installer needs `jq`, Docker Compose v2, and permission to write to Falco's configuration directories. Falco must be able to read metadata from the Docker daemon that runs Anton.
+
+Run these commands from the repository root. If you configure image overrides in the shell, export them before invoking the installer. Compose also reads image settings from the project's `.env`.
+
 ```bash
-sudo bash install-falco-rules.sh
+sudo --preserve-env=ANTON_SCANNER_IMAGE,ANTON_DASHBOARD_IMAGE bash watch/install-falco-rules.sh
 sudo systemctl restart falco-modern-bpf.service
 ```
 
-This copies the drop-in to `/etc/falco/config.d/` and the rules to `/etc/falco/rules.d/`, then validates them. The settings make every matching rule fire, print JSON, and append alerts to `/var/log/falco_events.json`. Nothing rotates that file.
+The installer resolves the image repositories from Compose, validates the rendered rules with Falco's defaults, and installs them in `/etc/falco/rules.d/` alongside a settings drop-in in `/etc/falco/config.d/`. Rerun the installer and restart the service whenever the configured repositories change. The service emits every matching rule as JSON and appends alerts to `/var/log/falco_events.json`. Configure log rotation for that file if you keep this output enabled.
 
-## Test the installed rules
+## Test live alerts and reporting
 
 ```bash
-bash test-alerts.sh
+bash watch/run-local.sh --test
 ```
 
-Needs Docker, `jq` and permission to read the journal. It makes throwaway copies of `alpine:3` under the Anton image names, triggers the rules inside short-lived containers and prints PASS or FAIL for each check. It restores any existing images with those names and removes what it created.
+The test needs the foreground prerequisites below, access to Docker, and the Linux `script` utility. It uses unique registry-qualified fixture image tags on the local daemon and removes its fixtures on exit. Each assertion reads events from the same foreground Falco stream that feeds the report. The test also checks that `watch/report-test.md` contains a promoted scanner alert and a dashboard credential alert with its file path. `bash watch/test-alerts.sh` runs the same test.
 
 ## Run the rater
 
 ```bash
-bash run-local.sh
+bash watch/run-local.sh
 ```
 
-Runs a second Falco in the foreground until Ctrl+C and writes `report.md`. It asks for your sudo password because Falco needs root. With `--test` it stops after 120 seconds and also runs `test-alerts.sh`, which needs the installed service.
+The launcher needs the pinned Rust toolchain, Docker Compose v2, `jq`, Falco with its upstream rules and container plugin, and sudo access for Falco. It reads the repositories from Compose and runs Falco in the foreground until Ctrl+C. The report goes to `watch/report.md` and Falco diagnostics go to `watch/falco.log`. Test mode uses separate report and log paths and bounds the capture to 120 seconds.
 
 ## Ratings
 
@@ -57,7 +61,7 @@ Runs a second Falco in the foreground until Ctrl+C and writes `report.md`. It as
 | Warning | Medium | Tell the team |
 | Notice and below | Low | Include in the summary |
 
-Alerts from the `anton-linux-scanner` and `anton-linux-dashboard` images move up one level. If you change the image names in `compose.yaml`, change them in `rules/anton_rules.yaml` and `src/main.rs` too.
+Alerts from the configured scanner and dashboard repositories move up one level. Tags and digests do not affect matching. When piping JSON into the rater directly, set `ANTON_SCANNER_REPOSITORY` and `ANTON_DASHBOARD_REPOSITORY` to the repository names without tags or digests. The report keeps the affected file, rename paths, or network endpoint when supplied by Falco. See the [redacted sample report](sample-report.md).
 
 ## Not done yet
 

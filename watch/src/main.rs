@@ -1,9 +1,8 @@
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::fs;
 use std::io::{self, BufRead, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
 
 const MAX_LISTED: usize = 200;
 const ANTON_IMAGES: [&str; 2] = ["anton-linux-scanner", "anton-linux-dashboard"];
@@ -41,6 +40,7 @@ struct Alert {
     rating: Rating,
     rule: String,
     place: String,
+    target: String,
     command: String,
 }
 
@@ -77,26 +77,36 @@ fn clean(text: &str) -> String {
     out
 }
 
-fn parse(line: &str) -> Option<Alert> {
+fn parse(line: &str, anton_images: [&str; 2]) -> Option<Alert> {
     let value: Value = serde_json::from_str(line).ok()?;
     let rule = value.get("rule")?.as_str()?;
     let priority = value.get("priority")?.as_str()?;
-    let field = |key: &str| value["output_fields"][key].as_str().unwrap_or("");
+    let field = |key: &str| {
+        value["output_fields"][key]
+            .as_str()
+            .filter(|text| !text.is_empty() && *text != "<NA>")
+    };
 
     let image = field("container.image.repository");
-    let name = field("container.name");
-    let in_anton = ANTON_IMAGES.contains(&image);
-    let place = [image, name]
-        .into_iter()
-        .find(|s| !s.is_empty())
-        .unwrap_or("host");
+    let in_anton = image.is_some_and(|image| anton_images.contains(&image));
+    let place = image.or_else(|| field("container.name")).unwrap_or("host");
+    let target = match (field("fs.path.source"), field("fs.path.target")) {
+        (Some(from), Some(to)) if from != to => format!("{} → {}", clean(from), clean(to)),
+        (from, to) => clean(
+            to.or(from)
+                .or_else(|| field("fs.path.name"))
+                .or_else(|| field("fd.name"))
+                .unwrap_or(""),
+        ),
+    };
 
     Some(Alert {
         time: clean(value["time"].as_str().unwrap_or("")),
         rating: rate(priority, in_anton),
         rule: clean(rule),
         place: clean(place),
-        command: clean(field("proc.cmdline")),
+        target,
+        command: clean(field("proc.cmdline").unwrap_or("")),
     })
 }
 
@@ -132,15 +142,15 @@ impl Report {
                 continue;
             }
             out += &format!(
-                "\n## {} ({})\n\nWhat to do: {}.\n\n| Time (UTC) | Rule | Where | Command |\n|---|---|---|---|\n",
+                "\n## {} ({})\n\nWhat to do: {}.\n\n| Time (UTC) | Rule | Where | Target | Command |\n|---|---|---|---|---|\n",
                 rating.label(),
                 self.counts[rating as usize],
                 rating.action()
             );
             for a in alerts {
                 out += &format!(
-                    "| {} | {} | `{}` | `{}` |\n",
-                    a.time, a.rule, a.place, a.command
+                    "| {} | {} | `{}` | `{}` | `{}` |\n",
+                    a.time, a.rule, a.place, a.target, a.command
                 );
             }
         }
@@ -148,18 +158,14 @@ impl Report {
     }
 
     fn save(&self, path: &Path) -> io::Result<()> {
-        let temp = path.with_extension("tmp");
-        match fs::remove_file(&temp) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut file = NamedTempFile::new_in(dir)?;
         file.write_all(self.markdown().as_bytes())?;
-        fs::rename(temp, path)
+        file.persist(path)?;
+        Ok(())
     }
 }
 
@@ -175,18 +181,25 @@ fn main() -> io::Result<()> {
     };
 
     let mut report = Report::default();
+    let scanner = std::env::var("ANTON_SCANNER_REPOSITORY");
+    let dashboard = std::env::var("ANTON_DASHBOARD_REPOSITORY");
+    let anton_images = [
+        scanner.as_deref().unwrap_or(ANTON_IMAGES[0]),
+        dashboard.as_deref().unwrap_or(ANTON_IMAGES[1]),
+    ];
     report.save(&path)?;
     eprintln!("Anton Watch is waiting for alerts.");
 
     for line in io::stdin().lock().split(b'\n') {
-        let Some(alert) = parse(&String::from_utf8_lossy(&line?)) else {
+        let Some(alert) = parse(&String::from_utf8_lossy(&line?), anton_images) else {
             continue;
         };
         println!(
-            "[{}] {} | {} | {}",
+            "[{}] {} | {} | {} | {}",
             alert.rating.label(),
             alert.rule,
             alert.place,
+            alert.target,
             alert.command
         );
         report.add(alert);
@@ -200,6 +213,7 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn priority_sets_rating() {
@@ -214,7 +228,50 @@ mod tests {
         assert_eq!(rate("Notice", true), Rating::Medium);
         assert_eq!(rate("Warning", true), Rating::High);
         let line = r#"{"rule":"R","priority":"Warning","output_fields":{"container.image.repository":"anton-linux-scanner","proc.cmdline":"sh"}}"#;
-        assert_eq!(parse(line).unwrap().rating, Rating::High);
+        assert_eq!(parse(line, ANTON_IMAGES).unwrap().rating, Rating::High);
+    }
+
+    #[test]
+    fn registry_repository_gets_promoted() {
+        let repos = [
+            "registry.example:5000/anton/scanner",
+            "registry.example/anton/dashboard",
+        ];
+        let line = r#"{"rule":"R","priority":"Warning","output_fields":{"container.image.repository":"registry.example:5000/anton/scanner"}}"#;
+        assert_eq!(parse(line, repos).unwrap().rating, Rating::High);
+        assert_eq!(parse(line, ANTON_IMAGES).unwrap().rating, Rating::Medium);
+    }
+
+    #[test]
+    fn report_keeps_file_rename_and_network_targets() {
+        let mut report = Report::default();
+        for (fields, target) in [
+            (
+                serde_json::json!({"fd.name": "/run/anton-tls/htpasswd"}),
+                "/run/anton-tls/htpasswd",
+            ),
+            (
+                serde_json::json!({"fd.name": "<NA>", "fs.path.name": "/var/lib/anton/history"}),
+                "/var/lib/anton/history",
+            ),
+            (
+                serde_json::json!({"fs.path.source": "/tmp/history", "fs.path.target": "/var/lib/anton/history"}),
+                "/tmp/history → /var/lib/anton/history",
+            ),
+            (
+                serde_json::json!({"fd.name": "127.0.0.1:8443"}),
+                "127.0.0.1:8443",
+            ),
+        ] {
+            let line =
+                serde_json::json!({"rule": "R", "priority": "Warning", "output_fields": fields});
+            let alert = parse(&line.to_string(), ANTON_IMAGES).unwrap();
+            assert_eq!(alert.target, target);
+            report.add(alert);
+        }
+        assert!(report
+            .markdown()
+            .contains("`/tmp/history → /var/lib/anton/history`"));
     }
 
     #[test]
@@ -229,27 +286,31 @@ mod tests {
             let line = format!(
                 r#"{{"rule":"R","priority":"Warning","output_fields":{{"container.image.repository":"{image}","container.name":"anton-linux-scanner"}}}}"#
             );
-            assert_eq!(parse(&line).unwrap().rating, Rating::Medium, "{image}");
+            assert_eq!(
+                parse(&line, ANTON_IMAGES).unwrap().rating,
+                Rating::Medium,
+                "{image}"
+            );
         }
     }
 
     #[test]
     fn report_is_readable_only_by_its_owner() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("anton-watch-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("report.md");
-        fs::write(dir.join("report.tmp"), "stale").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.md");
+        let sibling = dir.path().join("report.tmp");
+        fs::write(&sibling, "keep me").unwrap();
         fs::write(&path, "old").unwrap();
         Report::default().save(&path).unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode();
-        fs::remove_dir_all(&dir).unwrap();
         assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(sibling).unwrap(), "keep me");
     }
 
     #[test]
     fn non_alert_lines_are_ignored() {
-        assert!(parse("Falco initialized").is_none());
-        assert!(parse(r#"{"hello":1}"#).is_none());
+        assert!(parse("Falco initialized", ANTON_IMAGES).is_none());
+        assert!(parse(r#"{"hello":1}"#, ANTON_IMAGES).is_none());
     }
 }

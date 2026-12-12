@@ -1,5 +1,11 @@
 rule_matching: all
 json_output: true
+append_output:
+  - match:
+      source: syscall
+    extra_fields:
+      - container.name
+      - container.image.repository
 stdout_output:
   enabled: true
 file_output:

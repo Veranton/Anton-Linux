@@ -1,17 +1,28 @@
-- macro: anton_container
-  condition: (container.image.repository in (anton-linux-scanner, anton-linux-dashboard))
+- list: anton_scanner_repositories
+  items: ["anton-linux-scanner"]
+
+- list: anton_dashboard_repositories
+  items: ["anton-linux-dashboard"]
 
 - macro: anton_scanner
-  condition: (anton_container and container.image.repository = anton-linux-scanner)
+  condition: (container.image.repository in (anton_scanner_repositories))
 
 - macro: anton_dashboard
-  condition: (anton_container and container.image.repository = anton-linux-dashboard)
+  condition: (container.image.repository in (anton_dashboard_repositories))
+
+- macro: anton_container
+  condition: (anton_scanner or anton_dashboard)
+
+- list: anton_dashboard_health_commands
+  items:
+    - >-
+      sh -c test \"$(curl -ksS --max-time 2 -o /dev/null -w '%{http_code}' -H \"Host: ${ANTON_DASHBOARD_ORIGIN#https://}\" https://127.0.0.1:8443/api/status)\" = 401
 
 - macro: anton_expected_shell
   condition: >
     ((anton_scanner and proc.cmdline = "sh -c curl -fsS --max-time 2 --unix-socket /run/anton/anton.sock http://localhost/api/status | grep -q '\"root_status\":\"ready\"'")
     or (anton_dashboard and proc.cmdline = "sh /etc/anton/dashboard-entrypoint.sh")
-    or (anton_dashboard and proc.cmdline = "sh -c test \"$(curl -ksS --max-time 2 -o /dev/null -w '%{http_code}' -H \"Host: ${ANTON_DASHBOARD_ORIGIN#https://}\" https://127.0.0.1:8443/api/status)\" = 401"))
+    or (anton_dashboard and proc.cmdline in (anton_dashboard_health_commands)))
 
 - macro: anton_path_change
   condition: (evt.type in (rename, renameat, renameat2, unlink, unlinkat))
@@ -61,8 +72,11 @@
     evt.type in (connect, sendto, sendmsg, bind, listen)
     and anton_dashboard
     and (fd.typechar=4 or fd.typechar=6)
-    and not fd.sip in ("127.0.0.1", "::1")
-    and not (evt.type in (bind, listen) and proc.exepath = /usr/sbin/nginx)
+    and ((evt.type in (bind, listen) and not proc.exepath = /usr/sbin/nginx)
+         or (evt.type in (connect, sendto, sendmsg)
+             and not (fd.l4proto = tcp and fd.sip = "127.0.0.1" and fd.sport = 8443
+                      and proc.exepath = /usr/bin/curl
+                      and proc.pcmdline in (anton_dashboard_health_commands))))
   output: Anton dashboard used the network | evt_type=%evt.type connection=%fd.name command=%proc.cmdline exepath=%proc.exepath container.name=%container.name image=%container.image.repository
   priority: CRITICAL
   tags: [anton, container, network]
@@ -97,14 +111,13 @@
   tags: [anton, container, network]
 
 - rule: Anton - Program file modified
-  desc: An installed Anton program was opened for writing, renamed or removed, or truncate was called in an Anton container.
+  desc: An installed Anton program was opened for writing, renamed or removed.
   condition: >
     (open_write and fd.name startswith /usr/local/bin/anton)
     or (anton_path_change
         and (fs.path.name startswith /usr/local/bin/anton
              or fs.path.source startswith /usr/local/bin/anton
              or fs.path.target startswith /usr/local/bin/anton))
-    or (evt.type=truncate and anton_container)
   output: Anton program file changed | evt_type=%evt.type file=%fd.name path=%fs.path.name source=%fs.path.source target=%fs.path.target command=%proc.cmdline user=%user.name container.name=%container.name image=%container.image.repository
   priority: CRITICAL
   tags: [anton, filesystem, tampering]
@@ -116,8 +129,7 @@
      or (anton_path_change
          and (fs.path.name startswith /var/lib/anton/
               or fs.path.source startswith /var/lib/anton/
-              or fs.path.target startswith /var/lib/anton/))
-     or evt.type=truncate)
+              or fs.path.target startswith /var/lib/anton/)))
     and anton_scanner
     and not proc.exepath in (anton_program_paths)
   output: Anton scan history changed | evt_type=%evt.type file=%fd.name path=%fs.path.name source=%fs.path.source target=%fs.path.target command=%proc.cmdline exepath=%proc.exepath container.name=%container.name image=%container.image.repository
